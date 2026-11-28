@@ -13,11 +13,12 @@ import {
   Search,
   RefreshCcw,
   Calendar,
-  Bluetooth
+  Bluetooth,
+  DollarSign
 } from 'lucide-react';
 import { supabase, isConfigured } from '../lib/supabase';
 import { Campaign, Bag, Customer } from '../types';
-import { cn, printFallback, formatError } from '../lib/utils';
+import { cn, printFallback, formatError, formatMoney } from '../lib/utils';
 import { format } from 'date-fns';
 import { ConfirmationModal } from './ConfirmationModal';
 import { PromptModal } from './PromptModal';
@@ -27,6 +28,7 @@ import { K329PrintModal } from './K329PrintModal';
 import { K329ReceiptData } from '../lib/k329Printer';
 
 import { BagSettlement } from './BagSettlement';
+import { CampaignPaymentModal, getBagDebt } from './CampaignPaymentModal';
 import { useNavState } from '../hooks/useNavState';
 
 interface CampaignDetailsProps {
@@ -43,6 +45,7 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
   // Persistido: após uma recarga acidental, reabre o acerto que estava em andamento
   const [settlingBag, setSettlingBag] = useNavState<Bag | null>(`campaign:${campaign.id}:settlingBag`, null);
   const [assigningBag, setAssigningBag] = useState<Bag | null>(null);
+  const [payingBag, setPayingBag] = useState<Bag | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customerSearch, setCustomerSearch] = useState('');
   const [bagSearch, setBagSearch] = useState('');
@@ -703,10 +706,19 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
     if (bag.status === 'closed') statusName = 'acertada';
     else if (bag.status === 'open') statusName = 'aberta';
     else if (bag.status === 'overdue') statusName = 'vencida';
+    if (bag.status === 'closed') {
+      statusName += getBagDebt(bag) > 0 ? ' débito debito devendo' : ' pago quitada';
+    }
     const statusMatch = statusName.includes(term);
 
     return bagNumberMatch || customerMatch || notesMatch || statusMatch;
   });
+
+  // Resumo financeiro da campanha (somente sacolas acertadas)
+  const closedBags = bags.filter(b => b.status === 'closed');
+  const campaignReceived = closedBags.reduce((acc, b) => acc + Math.min(b.received_amount || 0, b.total_value || 0), 0);
+  const campaignDebt = closedBags.reduce((acc, b) => acc + getBagDebt(b), 0);
+  const bagsInDebt = closedBags.filter(b => getBagDebt(b) > 0).length;
 
   return (
     <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-300">
@@ -762,6 +774,38 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
         </div>
       </div>
 
+      {/* Resumo de recebimentos da campanha */}
+      {closedBags.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <button
+            type="button"
+            onClick={() => setBagSearch(bagsInDebt > 0 ? 'débito' : '')}
+            className={cn(
+              "text-left rounded-2xl border p-5 shadow-sm transition-all active:scale-[0.99]",
+              campaignDebt > 0 ? "bg-red-50 border-red-200 hover:bg-red-100/70" : "bg-white border-zinc-200"
+            )}
+            title={bagsInDebt > 0 ? 'Mostrar somente sacolas em débito' : undefined}
+          >
+            <p className={cn("text-[10px] font-bold uppercase tracking-widest", campaignDebt > 0 ? "text-red-500" : "text-zinc-400")}>
+              Débitos em aberto
+            </p>
+            <p className={cn("text-2xl font-black tabular-nums", campaignDebt > 0 ? "text-red-600" : "text-zinc-400")}>
+              R$ {formatMoney(campaignDebt)}
+            </p>
+            <p className={cn("text-xs", campaignDebt > 0 ? "text-red-500" : "text-zinc-400")}>
+              {bagsInDebt > 0 ? `${bagsInDebt} sacola${bagsInDebt > 1 ? 's' : ''} com saldo devedor • toque para filtrar` : 'Nenhum débito nesta campanha'}
+            </p>
+          </button>
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 shadow-sm">
+            <p className="text-[10px] font-bold uppercase tracking-widest text-emerald-600">Recebido</p>
+            <p className="text-2xl font-black tabular-nums text-emerald-700">R$ {formatMoney(campaignReceived)}</p>
+            <p className="text-xs text-emerald-600">
+              {closedBags.length - bagsInDebt} de {closedBags.length} sacola{closedBags.length > 1 ? 's' : ''} acertada{closedBags.length > 1 ? 's' : ''} quitada{closedBags.length - bagsInDebt === 1 ? '' : 's'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Barra de Pesquisa de Sacolas / Clientes e Legenda de Ações */}
       <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4">
         <div className="relative flex-1 max-w-md">
@@ -798,6 +842,12 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
               <Save className="w-3 h-3" />
             </div>
             <span>Acertar</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div className="p-1 bg-red-50 rounded-md text-red-600">
+              <DollarSign className="w-3 h-3" />
+            </div>
+            <span>Pagamento</span>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="p-1 bg-zinc-50 rounded-md text-amber-500">
@@ -869,8 +919,15 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
                 </tr>
               ) : (
                 <>
-                  {filteredBags.slice(0, 100).map((bag) => (
-                    <tr key={bag.id} className="hover:bg-zinc-50/50 transition-colors group">
+                  {filteredBags.slice(0, 100).map((bag) => {
+                    const debt = getBagDebt(bag);
+                    const paid = Math.min(bag.received_amount || 0, bag.total_value || 0);
+                    const isClosed = bag.status === 'closed';
+                    return (
+                    <tr key={bag.id} className={cn(
+                      "transition-colors group",
+                      isClosed && debt > 0 ? "bg-red-50/40 hover:bg-red-50/70" : "hover:bg-zinc-50/50"
+                    )}>
                       <td className="px-8 py-6">
                         <button 
                           onClick={() => handleBagClick(bag)}
@@ -899,11 +956,29 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
                       <td className="px-8 py-6">
                         <div>
                           <p className="font-bold text-zinc-800">{bag.total_items} itens</p>
-                          <p className="text-[10px] text-zinc-400">R$ {bag.total_value.toFixed(2)}</p>
+                          <p className="text-[10px] text-zinc-400">
+                            {isClosed ? 'Nota' : 'Valor'}: R$ {formatMoney(bag.total_value || 0)}
+                          </p>
+                          {isClosed && debt > 0 && (
+                            <p className="mt-1 text-xs font-bold text-red-600">Débito: R$ {formatMoney(debt)}</p>
+                          )}
                         </div>
                       </td>
                       <td className="px-8 py-6">
-                        {getStatusBadge(bag.status, campaign.return_date)}
+                        <div className="flex flex-col items-start gap-1">
+                          {isClosed && debt <= 0 ? (
+                            <span className="bg-emerald-100 text-emerald-700 px-3 py-1 rounded-lg text-[10px] font-bold uppercase">Pago</span>
+                          ) : isClosed ? (
+                            <span className="bg-red-100 text-red-700 px-3 py-1 rounded-lg text-[10px] font-bold uppercase">Em débito</span>
+                          ) : (
+                            getStatusBadge(bag.status, campaign.return_date)
+                          )}
+                          {isClosed && paid > 0 && (
+                            <span className="text-[11px] font-bold text-emerald-600 tabular-nums">
+                              {debt <= 0 ? `R$ ${formatMoney(bag.total_value || 0)} pago` : `Pago R$ ${formatMoney(paid)}`}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-8 py-6">
                         <div className="flex items-center justify-end gap-2">
@@ -914,6 +989,16 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
                               title="Acertar"
                             >
                               <Save className="w-4.5 h-4.5" />
+                            </button>
+                          )}
+                          {isClosed && debt > 0 && (
+                            <button
+                              onClick={() => setPayingBag(bag)}
+                              className="flex items-center gap-1.5 px-3 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all active:scale-95 shadow-sm"
+                              title="Lançar pagamento"
+                            >
+                              <DollarSign className="w-4 h-4" />
+                              <span className="hidden xl:inline">Pagamento</span>
                             </button>
                           )}
                           {bag.status === 'closed' && (
@@ -950,7 +1035,8 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                   {filteredBags.length > 100 && (
                     <tr>
                       <td colSpan={5} className="px-8 py-4 text-center text-xs text-zinc-500 bg-zinc-50">
@@ -999,6 +1085,14 @@ export function CampaignDetails({ campaign, onBack, onAddBag, onEditBag }: Campa
         onConfirm={(value) => datePromptModal.campaign && handleUpdateReturnDate(datePromptModal.campaign, value)}
         onCancel={() => setDatePromptModal({ isOpen: false })}
       />
+
+      {payingBag && (
+        <CampaignPaymentModal
+          bag={payingBag}
+          onClose={() => setPayingBag(null)}
+          onSaved={() => { setPayingBag(null); fetchBags(); }}
+        />
+      )}
 
       {/* Assign Customer Modal */}
       {assigningBag && (
